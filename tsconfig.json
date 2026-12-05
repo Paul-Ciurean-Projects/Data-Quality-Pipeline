@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "module": "commonjs",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true
+  },
+  "types": ["node", "jest"],
+  "include": ["bin/**/*.ts", "lib/**/*.ts"]
+}

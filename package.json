@@ -1,0 +1,25 @@
+{
+  "name": "aws-dataguard",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "synth": "cdk synth",
+    "test": "python -m unittest discover -s scripts -p 'test_*.py'"
+  },
+  "dependencies": {
+    "constructs": "^10.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "aws-cdk": "latest",
+    "aws-cdk-lib": "^2.278.0",
+    "prettier": "^3.10.2",
+    "ts-node": "^10.9.2",
+    "typescript": "~5.9.3"
+  }
+}

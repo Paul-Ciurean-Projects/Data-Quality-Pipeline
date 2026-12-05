@@ -1,0 +1,17 @@
+node_modules/
+cdk.out/
+cdk.context.json
+*.local
+.env*
+.aws/
+*.pem
+*.key
+*.log
+*.tar.gz
+*.zip
+*inventory*
+*outputs*.json
+__pycache__/
+.venv/
+.DS_Store
+template.yaml
