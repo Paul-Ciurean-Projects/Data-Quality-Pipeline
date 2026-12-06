@@ -2,7 +2,7 @@
 
 **A data quality pipeline on AWS with event-driven ingestion and failure notifications, built with AWS CDK and TypeScript.**
 
-**Medium article:** [Your Data Pipeline Succeeded. But Can You Trust Your Data?](MEDIUM_ARTICLE_URL) — publication link coming soon.
+**Medium article:** [Your Data Pipeline Succeeded. But Can You Trust Your Data?](https://medium.com/@paul_0307/your-data-pipeline-succeeded-but-can-you-trust-your-data-0ea1149332ed).
 
 A successful data pipeline does not necessarily produce trustworthy data. Infrastructure can remain healthy, ingestion can succeed, and ETL jobs can complete while incorrect data silently reaches downstream consumers.
 
@@ -485,7 +485,9 @@ Do not repeatedly submit the same dataset without resetting the environment. Kin
 
 ## Article testing companion
 
-The [testing guide](testing/README.md) contains the original synthetic batch producers, a reconstructed first-record sender and expanded Athena queries for the article experiments. It covers malformed JSON ingestion, raw-to-curated reconciliation, defect injection, object-level quarantine, aggregate repeatability and corrected replay.
+To reproduce the project from a fresh AWS sandbox, follow [Deployment](#deployment), the [Demonstration runbook](#demonstration-runbook), and [Cleanup and costs](#cleanup-and-costs). This sequence covers the full pipeline from ingestion through quality checks, quarantine, and corrected replay.
+
+To reproduce the article's experiments, follow the [testing guide](testing/README.md) after deployment. It contains the original synthetic batch producers, a reconstructed first-record sender, and Athena queries for malformed JSON ingestion, raw-to-curated reconciliation, defect injection, object-level quarantine, aggregate repeatability, and corrected replay.
 
 Use either the consolidated `scripts/produce.py` runbook above or the historical producers in `testing/scripts/`, not both against the same dataset. Start with an empty sandbox. The final ETL implementation already resolves mixed numeric types, so the historical silent price loss is not expected when running the fixed job.
 
