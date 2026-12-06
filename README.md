@@ -1,12 +1,18 @@
 # AWS DataGuard
 
-**An event-driven data quality pipeline on AWS, built with AWS CDK and TypeScript.**
+**A data quality pipeline on AWS with event-driven ingestion and failure notifications, built with AWS CDK and TypeScript.**
+
+**Medium article:** [Your Data Pipeline Succeeded. But Can You Trust Your Data?](MEDIUM_ARTICLE_URL) — publication link coming soon.
 
 A successful data pipeline does not necessarily produce trustworthy data. Infrastructure can remain healthy, ingestion can succeed, and ETL jobs can complete while incorrect data silently reaches downstream consumers.
 
 DataGuard demonstrates how schema normalisation, data quality enforcement and event-driven notifications can help prevent defective data from reaching an analytical dataset.
 
 The project uses a fully synthetic vehicle-auction dataset and was implemented, investigated and validated through both the AWS Management Console and AWS CDK.
+
+## Contents
+
+[Architecture](#architecture) · [Engineering findings](#key-engineering-findings) · [Validation results](#validation-results) · [Repository structure](#repository-structure) · [Setup](#local-setup) · [Deployment](#deployment) · [Demonstration runbook](#demonstration-runbook) · [Article testing companion](#article-testing-companion) · [Limitations](#limitations-and-production-considerations) · [Cleanup](#cleanup-and-costs)
 
 ## Architecture
 
@@ -31,7 +37,7 @@ flowchart LR
     R -. Manual isolation .-> Q[Quarantine S3]
 ```
 
-The pipeline separates ingestion, transformation, validation, publication and operational notification.
+The pipeline separates ingestion, transformation, validation, publication and operational notification. Ingestion and data quality failure notifications are event-driven; crawler execution, ETL execution and quarantine are manually initiated.
 
 Defective datasets are rejected before the curated write begins. Operators can investigate and manually quarantine problematic input before reprocessing.
 
@@ -87,7 +93,7 @@ During the original implementation, Glue successfully completed a transformation
 | Revenue after incorrect mapping | £9,337,331.84 |
 | Silent revenue discrepancy | £13,500.00 |
 
-A separate diagnostic experiment reproduced the behaviour.
+A separate diagnostic experiment reproduced the behaviour of the mixed numeric branches. The exact original visual ETL configuration could not be reconstructed, and the standalone diagnostic script is not included in this repository.
 
 Glue represented the mixed numeric values as a DynamicFrame choice type containing integer and double branches. A double-only mapping converted the integer-valued prices into nulls.
 
@@ -106,7 +112,7 @@ df = df.withColumn(
 )
 ```
 
-The corrected transformation preserved all 501 transactions and reconciled the expected revenue.
+The corrected transformation preserved all 501 transactions and reconciled the expected revenue. The intermediate double conversion is sufficient for this synthetic experiment but does not guarantee exact decimal precision for arbitrary financial inputs. Production financial data requires an explicit precision and rounding policy.
 
 ### 3. Data quality must control publication
 
@@ -201,6 +207,10 @@ Three local producer unit tests also passed, covering clean, defective and corre
 │   └── privacy_check.py
 ├── sql/
 │   └── validation.sql
+├── testing/
+│   ├── scripts/
+│   ├── sql/
+│   └── README.md
 ├── cdk.json
 ├── package.json
 ├── package-lock.json
@@ -297,123 +307,167 @@ Never commit credentials or email addresses. The supplied email is visible to au
 
 ## Demonstration runbook
 
-### Step 1 — Ingest the clean dataset
+Run the following commands from the repository root, with the virtual environment active and the same AWS profile and region used for deployment. The examples use a Bash shell.
 
 ```bash
-python scripts/produce.py clean \
-  --region eu-west-2 \
-  --stream dataguard-auction-stream
+export AWS_REGION=eu-west-2
+export AWS_DEFAULT_REGION="$AWS_REGION"
+export AWS_PAGER=""
+BUCKET=$(aws cloudformation describe-stacks --stack-name DataGuardStack \
+  --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue | [0]" --output text)
+printf '%s\n' "$BUCKET"
 ```
 
-The producer submits 501 synthetic transactions.
-
-Wait for Firehose delivery and verify the raw objects in the deployed S3 bucket.
-
-Firehose uses a 60-second buffering interval and a 1 MiB buffering size. Actual delivery timing may vary.
-
-### Step 2 — Discover the raw schema
+Confirm that `BUCKET` is the application bucket before continuing. Use a fresh stack for each test sequence.
 
 ```bash
-aws glue start-crawler \
-  --name dataguard-raw-crawler \
-  --region eu-west-2
+raw_objects() {
+  aws s3 ls "s3://$BUCKET/raw/" --recursive
+}
+
+crawl() {
+  aws glue start-crawler --name dataguard-raw-crawler || return
+  until [ "$(aws glue get-crawler --name dataguard-raw-crawler \
+    --query 'Crawler.State' --output text)" = READY ]; do sleep 10; done
+  aws glue get-crawler --name dataguard-raw-crawler \
+    --query 'Crawler.LastCrawl.{Status:Status,Error:ErrorMessage}' --output table
+  [ "$(aws glue get-crawler --name dataguard-raw-crawler \
+    --query 'Crawler.LastCrawl.Status' --output text)" = SUCCEEDED ]
+}
+
+etl() {
+  local run state
+  run=$(aws glue start-job-run --job-name dataguard-auction-etl \
+    --query JobRunId --output text) || return
+  while true; do
+    state=$(aws glue get-job-run --job-name dataguard-auction-etl \
+      --run-id "$run" --query 'JobRun.JobRunState' --output text) || return
+    case "$state" in
+      STARTING|RUNNING|STOPPING|WAITING) sleep 10 ;;
+      *) break ;;
+    esac
+  done
+  aws glue get-job-run --job-name dataguard-auction-etl --run-id "$run" \
+    --query 'JobRun.{Id:Id,State:JobRunState,Error:ErrorMessage}' --output table || return
+  [ "$state" = "${1:-SUCCEEDED}" ]
+}
+
+athena() {
+  local query_id state
+  query_id=$(aws athena start-query-execution --work-group dataguard-workgroup \
+    --query-string "$1" --result-reuse-configuration '{"ResultReuseByAgeConfiguration":{"Enabled":false}}' \
+    --query QueryExecutionId --output text) || return
+  while true; do
+    state=$(aws athena get-query-execution --query-execution-id "$query_id" \
+      --query 'QueryExecution.Status.State' --output text) || return
+    case "$state" in
+      QUEUED|RUNNING) sleep 3 ;;
+      SUCCEEDED) break ;;
+      *) aws athena get-query-execution --query-execution-id "$query_id" \
+           --query 'QueryExecution.Status' --output table
+         return 1 ;;
+    esac
+  done
+  aws athena get-query-results --query-execution-id "$query_id" \
+    --query 'ResultSet.Rows[*].Data[*].VarCharValue' --output json
+}
+
+raw_counts() {
+  athena 'SELECT count(*) AS raw_rows, count(DISTINCT transaction_id) AS unique_ids FROM dataguard_raw.raw'
+}
+
+curated_counts() {
+  athena "$(sed -n '2,10p' sql/validation.sql)"
+}
 ```
 
-Monitor the crawler:
+### Step 1 — Publish the clean dataset
 
 ```bash
-aws glue get-crawler \
-  --name dataguard-raw-crawler \
-  --region eu-west-2 \
-  --query 'Crawler.{State:State,LastRun:LastCrawl.Status}' \
-  --output table
+python scripts/produce.py clean --region "$AWS_REGION"
+raw_objects
 ```
 
-Wait until the crawler is `READY` and the last crawl has `SUCCEEDED`.
-
-Verify the `dataguard_raw.raw` table and its discovered date partitions.
-
-### Step 3 — Transform and validate
+Repeat `raw_objects` until the batch is delivered. Firehose buffers records for about 60 seconds and delivery can take longer. Then run:
 
 ```bash
-aws glue start-job-run \
-  --job-name dataguard-auction-etl \
-  --region eu-west-2
+crawl
+raw_counts
+etl
+curated_counts
 ```
 
-Wait for the job to succeed.
+Expect 501 raw and curated rows, 501 unique IDs, zero tested defects, a 100% quality score in the Glue job's Data Quality results, and £9,350,831.84 in curated revenue. Record the curated result for comparison.
 
-Using the `dataguard-workgroup` Athena workgroup, execute the queries in `sql/validation.sql`.
-
-Expected baseline:
-
-| Metric | Expected |
-|---|---:|
-| Total transactions | 501 |
-| Unique transactions | 501 |
-| Tested defects | 0 |
-| Data quality score | 100% |
-| Total revenue | £9,350,831.84 |
-
-### Step 4 — Inject defective data
+### Step 2 — Reject defective data
 
 ```bash
-python scripts/produce.py invalid \
-  --region eu-west-2 \
-  --stream dataguard-auction-stream
+python scripts/produce.py invalid --region "$AWS_REGION"
+raw_objects
 ```
 
-Wait for delivery and verify the new raw object.
-
-Rerun the crawler if the input introduces a new date partition.
-
-Start the Glue ETL job again.
-
-Expected behaviour:
-
-- 507 raw records and 506 unique transaction identifiers.
-- Four successful and five failed data quality rules.
-- A data quality score of approximately 44.44%.
-- Glue job failure caused by the data quality gate.
-- EventBridge routing of the failed evaluation event.
-- SNS notification if an email subscription is confirmed.
-- The previous curated dataset remains unchanged.
-
-Disable Athena query result reuse when validating the curated dataset after the failed run.
-
-### Step 5 — Investigate and quarantine
-
-Use Athena's `$path` metadata column to identify defective source objects.
-
-Inspect the records before taking action.
-
-Copy defective batch objects into the `quarantine/data-quality/` prefix, preserving unique object names. Verify the copies before deleting the corresponding raw objects.
-
-Never delete valid baseline data. If delivery combines valid and defective records in the same object, isolate or reconstruct the records carefully.
-
-Run the ETL job again after verifying the raw dataset has returned to its clean baseline.
-
-### Step 6 — Replay corrected data
+Repeat `raw_objects` until the new object or objects appear. Then run:
 
 ```bash
-python scripts/produce.py corrected \
-  --region eu-west-2 \
-  --stream dataguard-auction-stream
+crawl
+raw_counts
+etl FAILED
+curated_counts
+athena "$(sed -n '12,14p' sql/validation.sql)"
 ```
 
-Wait for delivery, discover any new partitions and rerun ETL.
+Expect 507 raw rows and 506 unique IDs. Check that the Glue run failed at the quality gate, with four passed rules and five failed rules. Compare the curated result against the clean baseline. If you deployed with an email address and confirmed the subscription, check your inbox for the failed evaluation notification.
 
-Expected final results:
+### Step 3 — Quarantine and recover
 
-| Metric | Expected |
-|---|---:|
-| Total transactions | 507 |
-| Unique transactions | 507 |
-| Tested defects | 0 |
-| Data quality score | 100% |
-| Total revenue | £9,440,834.34 |
+Take each suspect key from the previous query's `$path` result. Inspect the whole object before moving it. The clean batch also contains `TXN-0001`.
 
-Corrected values and timestamps are synthetic demonstration choices. Real-world corrections require an authoritative data source and appropriate preservation of original event timestamps.
+```bash
+RAW_KEY='raw/year=YYYY/month=MM/day=DD/REPLACE_WITH_EXACT_OBJECT_NAME'
+aws s3 cp "s3://$BUCKET/$RAW_KEY" -
+```
+
+For each object containing only the defective batch, copy it, check the copied contents byte for byte, and remove the original only if the checks succeed. If an object mixes clean and defective records, isolate them before proceeding.
+
+```bash
+QUARANTINE_KEY="quarantine/data-quality/$RAW_KEY"
+work_dir=$(mktemp -d)
+aws s3 cp "s3://$BUCKET/$RAW_KEY" "$work_dir/raw" &&
+  aws s3 cp "s3://$BUCKET/$RAW_KEY" "s3://$BUCKET/$QUARANTINE_KEY" &&
+  aws s3 cp "s3://$BUCKET/$QUARANTINE_KEY" "$work_dir/quarantined" &&
+  cmp "$work_dir/raw" "$work_dir/quarantined" &&
+  aws s3 rm "s3://$BUCKET/$RAW_KEY"
+rm -f "$work_dir/raw" "$work_dir/quarantined"
+rmdir "$work_dir"
+```
+
+```bash
+raw_counts
+etl
+curated_counts
+etl
+curated_counts
+```
+
+Expect 501 raw rows before restarting ETL. Compare both curated results against the original baseline.
+
+### Step 4 — Replay corrected data
+
+```bash
+python scripts/produce.py corrected --region "$AWS_REGION"
+raw_objects
+```
+
+Repeat `raw_objects` until the corrected batch is delivered. Then run:
+
+```bash
+crawl
+raw_counts
+etl
+curated_counts
+```
+
+Expect 507 raw and curated rows, 507 unique IDs, zero tested defects, a 100% quality score, and £9,440,834.34 in curated revenue.
 
 ### Local dataset preview
 
@@ -428,6 +482,14 @@ This emits newline-delimited JSON without contacting AWS.
 The baseline seed and reference vehicle age year are fixed to reproduce the original experiment's mixed numeric values. Timestamps are generated at execution time.
 
 Do not repeatedly submit the same dataset without resetting the environment. Kinesis and Firehose delivery do not provide exactly-once guarantees. Partial submissions require investigation rather than blind retries.
+
+## Article testing companion
+
+The [testing guide](testing/README.md) contains the original synthetic batch producers, a reconstructed first-record sender and expanded Athena queries for the article experiments. It covers malformed JSON ingestion, raw-to-curated reconciliation, defect injection, object-level quarantine, aggregate repeatability and corrected replay.
+
+Use either the consolidated `scripts/produce.py` runbook above or the historical producers in `testing/scripts/`, not both against the same dataset. Start with an empty sandbox. The final ETL implementation already resolves mixed numeric types, so the historical silent price loss is not expected when running the fixed job.
+
+The historical clean producer uses the current year, whereas the consolidated producer fixes the reference year. Historical revenue figures and the number of integer-valued prices may therefore differ when using the historical producer in later years. The companion package has not been independently executed end to end in AWS.
 
 ## Event-driven notifications
 
@@ -448,7 +510,7 @@ The notification mechanism was successfully validated in AWS.
 
 The current source uses a structured JSON notification format, which was introduced after the end-to-end smoke test to avoid escaped newline characters in email messages. This revision passed TypeScript compilation and CDK synthesis but has not been independently runtime-tested.
 
-The rule monitors data quality failures, not every possible Glue infrastructure or execution failure.
+The rule monitors data quality failures, not every possible Glue infrastructure or execution failure. Event delivery is best effort; production monitoring should also cover job failures and dataset freshness.
 
 ## Design decisions
 
@@ -512,11 +574,25 @@ npx cdk destroy DataGuardStack
 
 The CDK-managed cleanup Lambda exists solely to support automatic S3 object deletion during stack destruction. It is not part of the data processing pipeline.
 
-Verify that the stack, Kinesis stream, Firehose delivery stream and application bucket have been removed. Check for remaining service-managed logs and crawler-created catalog metadata.
+Verify deletion using the same profile and region. The stack, stream and delivery-stream lookups should report that each resource is missing. The bucket check should return HTTP 404 with an account identity that has permission to check that bucket. An access-denied response does not establish deletion.
 
-The CDK bootstrap stack and its deployment assets are separate from the application and are not removed by this command.
+```bash
+aws cloudformation describe-stacks --stack-name DataGuardStack
+aws kinesis describe-stream-summary --stream-name dataguard-auction-stream
+aws firehose describe-delivery-stream --delivery-stream-name dataguard-auction-delivery
+aws s3api head-bucket --bucket "$BUCKET"
+aws logs describe-log-groups --log-group-name-prefix /dataguard/ --query 'logGroups[].logGroupName'
+aws logs describe-log-groups --log-group-name-prefix /aws-glue/jobs/ --query 'logGroups[].logGroupName'
+```
 
-Do not delete shared bootstrap infrastructure or deploy this destructive sandbox configuration over production data.
+The application stack owns the Glue databases, job and crawler, Athena workgroup, EventBridge rule, and SNS topic. The log queries help identify any service-created log groups after stack deletion. In a shared account, check ownership before removing a log group. For a confirmed leftover owned by this run, use `aws logs delete-log-group --log-group-name EXACT_LOG_GROUP_NAME`.
+
+CDK bootstrap infrastructure and its cached deployment assets have a separate lifecycle. Keep them in a shared account. If you created a dedicated, disposable bootstrap stack solely for this run, delete it separately after the application stack. Any bootstrap resources retained by CloudFormation must be reviewed separately before removal.
+
+```bash
+aws cloudformation delete-stack --stack-name CDKToolkit
+aws cloudformation wait stack-delete-complete --stack-name CDKToolkit
+```
 
 ## Privacy
 
